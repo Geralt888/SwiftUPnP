@@ -31,16 +31,31 @@ import UIKit
 import AppKit
 #endif
 
-struct UserAgentGenerator {
-    var UAString: String {
+public struct UserAgentGenerator {
+    public init() {}
+
+    public var UAString: String {
         "\(appNameAndVersion()) \(deviceName()) \(deviceVersion()) \(CFNetworkVersion()) \(DarwinVersion())"
+    }
+
+    public static func formatMacOSVersion(_ version: OperatingSystemVersion) -> String {
+        "macOS/\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }
+
+    private static func readUtsnameString<T>(_ tuple: T) -> String {
+        var copy = tuple
+        return withUnsafePointer(to: &copy) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<T>.size) { cString in
+                String(cString: cString).trimmingCharacters(in: .controlCharacters)
+            }
+        }
     }
 
     // eg. Darwin/16.3.0
     private func DarwinVersion() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
-        let dv = String(bytes: Data(bytes: &sysinfo.release, count: Int(_SYS_NAMELEN)), encoding: .ascii)!.trimmingCharacters(in: .controlCharacters)
+        let dv = Self.readUtsnameString(sysinfo.release)
         return "Darwin/\(dv)"
     }
 
@@ -52,23 +67,23 @@ struct UserAgentGenerator {
         return "CFNetwork/\(version)"
     }
 
-    // eg. iOS/10_1
+    // eg. iOS/10_1 or macOS/15.2.0
     private func deviceVersion() -> String {
         #if canImport(UIKit)
         let currentDevice = UIDevice.current
         return "\(currentDevice.systemName)/\(currentDevice.systemVersion)"
         #elseif canImport(AppKit)
-        return "\(ProcessInfo.processInfo.operatingSystemVersion)"
+        return Self.formatMacOSVersion(ProcessInfo.processInfo.operatingSystemVersion)
         #else
         return ""
         #endif
     }
 
-    // eg. iPhone5,2
+    // eg. iPhone5,2 or arm64
     private func deviceName() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
-        return String(bytes: Data(bytes: &sysinfo.machine, count: Int(_SYS_NAMELEN)), encoding: .ascii)!.trimmingCharacters(in: .controlCharacters)
+        return Self.readUtsnameString(sysinfo.machine)
     }
 
     // eg. MyApp/1

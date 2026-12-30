@@ -130,7 +130,7 @@ enum IPHelper {
 }
 
 extension Logger {
-    private static var subsystem = Bundle.main.bundleIdentifier!
+    private static var subsystem = Bundle.main.bundleIdentifier ?? "SwiftUPnP"
 
     /// Logs the view cycles like viewDidLoad.
     static let swiftUPnP = Logger(subsystem: subsystem, category: "SwiftUPnP")

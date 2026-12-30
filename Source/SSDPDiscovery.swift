@@ -27,9 +27,27 @@
 import Foundation
 import os.log
 
-public enum UPnPError: Error {
+public enum UPnPError: Error, Equatable, LocalizedError {
     case alreadyConnected
     case networkingError(String)
+    case httpError(statusCode: Int, action: String, body: String?)
+    case invalidResponse(action: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .alreadyConnected:
+            return "UPnP discovery is already active."
+        case let .networkingError(message):
+            return message
+        case let .httpError(statusCode, action, body):
+            if let body, !body.isEmpty {
+                return "UPnP \(action) failed with HTTP \(statusCode): \(body)"
+            }
+            return "UPnP \(action) failed with HTTP \(statusCode)."
+        case let .invalidResponse(action):
+            return "UPnP \(action) returned a non-HTTP response."
+        }
+    }
 }
 
 enum SSDPMessageType: String {
@@ -43,6 +61,9 @@ class SSDPDiscovery: NSObject {
     let multicastGroupAddress = "239.255.255.250"
     let multicastUDPPort: UInt16 = 1900
     var types = [String]()
+    weak var registry: UPnPRegistry?
+    var usesExplicitRegistry = false
+    var onDiscoveryError: ((Error) -> Void)?
 
     func searchRequestData(forType type: String) -> Data? {
         ["M-SEARCH * HTTP/1.1",
@@ -66,13 +87,15 @@ class SSDPDiscovery: NSObject {
                 /// ST = Search Target - SSDP discovered as a result of using M-SEARCH requests
 
                 if let ssdpType = (headers["st"] != nil ? headers["st"] : headers["nt"]), types.contains(ssdpType) {
+                    let targetRegistry: UPnPRegistry? = usesExplicitRegistry ? registry : UPnPRegistry.shared
+                    guard let targetRegistry else { return }
                     if messageType == .unavailableNotification {
-                        Task {
-                            await UPnPRegistry.shared.remove(UPnPDevice(uuid: uuid, deviceId: deviceId, deviceType: ssdpType, url: locationURL, lastSeen: Date()))
+                        Task { [weak targetRegistry] in
+                            await targetRegistry?.remove(UPnPDevice(uuid: uuid, deviceId: deviceId, deviceType: ssdpType, url: locationURL, lastSeen: Date()))
                         }
                     } else {
-                        Task {
-                            await UPnPRegistry.shared.add(UPnPDevice(uuid: uuid, deviceId: deviceId, deviceType: ssdpType, url: locationURL, lastSeen: Date()))
+                        Task { [weak targetRegistry] in
+                            await targetRegistry?.add(UPnPDevice(uuid: uuid, deviceId: deviceId, deviceType: ssdpType, url: locationURL, lastSeen: Date()))
                         }
                     }
                 }
@@ -86,12 +109,17 @@ class SSDPDiscovery: NSObject {
             var headers = [String: String]()
 
             message.enumerateLines(invoking: { line, _ in
+                let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if httpMethodLine == nil {
-                    httpMethodLine = line
-                } else {
-                    let parts = line.components(separatedBy: ": ")
-                    if parts.count == 2 {
-                        headers[String(parts[0].lowercased())] = String(parts[1])
+                    if !trimmedLine.isEmpty {
+                        httpMethodLine = trimmedLine
+                    }
+                } else if let colonIndex = trimmedLine.firstIndex(of: ":") {
+                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces).lowercased()
+                    let valueStart = trimmedLine.index(after: colonIndex)
+                    let value = trimmedLine[valueStart...].trimmingCharacters(in: .whitespaces)
+                    if !key.isEmpty {
+                        headers[key] = value
                     }
                 }
             })

@@ -26,55 +26,255 @@
 
 import CocoaAsyncSocket
 import Combine
+import Darwin
 import Foundation
 import os.log
 
 class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
-    private var multicastSocket: GCDAsyncUdpSocket?
+    private struct SenderSocketEntry {
+        let interface: SSDPNetworkInterface
+        let socket: GCDAsyncUdpSocket
+    }
+
+    private static let multicastTTL: UInt8 = 4
+
+    private var listenerSocket: GCDAsyncUdpSocket?
+    private var senderSockets: [SenderSocketEntry] = []
+    private var isStopping = false
+    private let interfaceProvider: () -> [SSDPNetworkInterface]
+
+    init(interfaceProvider: @escaping () -> [SSDPNetworkInterface] = SSDPNetworkInterfaceFilter.activePhysicalIPv4Interfaces) {
+        self.interfaceProvider = interfaceProvider
+        super.init()
+    }
+
+    var activeSenderSocketCount: Int {
+        senderSockets.count
+    }
+
+    var hasActiveListenerSocket: Bool {
+        listenerSocket != nil
+    }
 
     func startDiscovery(forTypes types: [String]) throws {
-        guard multicastSocket == nil else { throw UPnPError.alreadyConnected }
+        guard listenerSocket == nil, senderSockets.isEmpty else { throw UPnPError.alreadyConnected }
 
-        let multicastSocket = GCDAsyncUdpSocket(delegate: self, delegateQueue: DispatchQueue.main)
-        multicastSocket.setIPv4Enabled(true)
-        multicastSocket.setIPv6Enabled(true)
+        isStopping = false
+        let physicalInterfaces = interfaceProvider()
 
-        try multicastSocket.enableReusePort(true)
-        try multicastSocket.enableBroadcast(true)
-        try multicastSocket.bind(toPort: multicastUDPPort)
-        try multicastSocket.joinMulticastGroup(multicastGroupAddress)
-        try multicastSocket.beginReceiving()
+        let listener = GCDAsyncUdpSocket(delegate: self, delegateQueue: DispatchQueue.main)
+        listener.setIPv4Enabled(true)
+        listener.setIPv6Enabled(false)
+
+        do {
+            try listener.enableReusePort(true)
+            try listener.enableBroadcast(true)
+            try listener.bind(toPort: multicastUDPPort)
+
+            if physicalInterfaces.isEmpty {
+                do {
+                    try listener.joinMulticastGroup(multicastGroupAddress)
+                } catch {
+                    Logger.swiftUPnP.error("SSDP listener fallback joinMulticastGroup failed: \(error.localizedDescription)")
+                    onDiscoveryError?(error)
+                }
+            } else {
+                var joinedAny = false
+                for iface in physicalInterfaces {
+                    do {
+                        try listener.joinMulticastGroup(multicastGroupAddress, onInterface: iface.name)
+                        joinedAny = true
+                    } catch {
+                        Logger.swiftUPnP.error("SSDP joinMulticastGroup failed on \(iface.name) (\(iface.address)): \(error.localizedDescription)")
+                        onDiscoveryError?(error)
+                    }
+                }
+                if !joinedAny {
+                    do {
+                        try listener.joinMulticastGroup(multicastGroupAddress)
+                    } catch {
+                        Logger.swiftUPnP.error("SSDP listener default joinMulticastGroup failed: \(error.localizedDescription)")
+                        onDiscoveryError?(error)
+                    }
+                }
+            }
+
+            try listener.beginReceiving()
+        } catch {
+            listener.close()
+            throw error
+        }
+
+        var createdSenders: [SenderSocketEntry] = []
+        for iface in physicalInterfaces {
+            if let sender = makeBoundSenderSocket(for: iface) {
+                createdSenders.append(SenderSocketEntry(interface: iface, socket: sender))
+            }
+        }
 
         self.types = types
-        self.multicastSocket = multicastSocket
+        listenerSocket = listener
+        senderSockets = createdSenders
     }
 
     func stopDiscovery() {
-        guard let multicastSocket else { return }
-
-        multicastSocket.close()
-        self.multicastSocket = nil
+        isStopping = true
+        let listenerToClose = listenerSocket
+        let sendersToClose = senderSockets
+        listenerSocket = nil
+        senderSockets.removeAll(keepingCapacity: false)
         types = []
+
+        listenerToClose?.setDelegate(nil)
+        listenerToClose?.close()
+        for entry in sendersToClose {
+            entry.socket.setDelegate(nil)
+            entry.socket.close()
+        }
+        isStopping = false
     }
 
     func searchRequest() {
-        guard let multicastSocket else { return }
+        let targets: [GCDAsyncUdpSocket]
+        if !senderSockets.isEmpty {
+            targets = senderSockets.map(\.socket)
+        } else if let listenerSocket {
+            targets = [listenerSocket]
+        } else {
+            return
+        }
 
         for type in types {
-            if let data = searchRequestData(forType: type) {
-                multicastSocket.send(data, toHost: multicastGroupAddress, port: multicastUDPPort, withTimeout: 3, tag: type.hashValue)
+            guard let data = searchRequestData(forType: type) else { continue }
+            for socket in targets {
+                socket.send(data, toHost: multicastGroupAddress, port: multicastUDPPort, withTimeout: 3, tag: type.hashValue)
             }
+        }
+    }
+
+    // MARK: - Per-interface sender socket
+
+    private func makeBoundSenderSocket(for iface: SSDPNetworkInterface) -> GCDAsyncUdpSocket? {
+        let sender = GCDAsyncUdpSocket(delegate: self, delegateQueue: DispatchQueue.main)
+        sender.setIPv4Enabled(true)
+        sender.setIPv6Enabled(false)
+
+        do {
+            try sender.bind(toPort: 0, interface: iface.address)
+            configureMulticastOptions(on: sender, interface: iface)
+            try sender.beginReceiving()
+            return sender
+        } catch {
+            Logger.swiftUPnP.error("SSDP sender creation failed on \(iface.name) (\(iface.address)): \(error.localizedDescription)")
+            sender.setDelegate(nil)
+            sender.close()
+            onDiscoveryError?(error)
+            return nil
+        }
+    }
+
+    private func configureMulticastOptions(on socket: GCDAsyncUdpSocket, interface iface: SSDPNetworkInterface) {
+        socket.perform {
+            let fd = socket.socket4FD()
+            guard fd >= 0 else { return }
+
+            var interfaceAddress = in_addr()
+            if inet_pton(AF_INET, iface.address, &interfaceAddress) == 1 {
+                let rc = setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_MULTICAST_IF,
+                    &interfaceAddress,
+                    socklen_t(MemoryLayout<in_addr>.size)
+                )
+                if rc != 0 {
+                    Logger.swiftUPnP.error("setsockopt(IP_MULTICAST_IF) failed on \(iface.name): errno=\(errno)")
+                }
+            }
+
+            if iface.interfaceIndex > 0 {
+                var ifIndex = iface.interfaceIndex
+                let rc = setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_BOUND_IF,
+                    &ifIndex,
+                    socklen_t(MemoryLayout<UInt32>.size)
+                )
+                if rc != 0 {
+                    Logger.swiftUPnP.error("setsockopt(IP_BOUND_IF) failed on \(iface.name) idx=\(iface.interfaceIndex): errno=\(errno)")
+                }
+            }
+
+            var ttl: UInt8 = Self.multicastTTL
+            let ttlResult = setsockopt(
+                fd,
+                IPPROTO_IP,
+                IP_MULTICAST_TTL,
+                &ttl,
+                socklen_t(MemoryLayout<UInt8>.size)
+            )
+            if ttlResult != 0 {
+                var ttlInt = Int32(Self.multicastTTL)
+                let fallbackResult = setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_MULTICAST_TTL,
+                    &ttlInt,
+                    socklen_t(MemoryLayout<Int32>.size)
+                )
+                if fallbackResult != 0 {
+                    Logger.swiftUPnP.error("setsockopt(IP_MULTICAST_TTL) failed on \(iface.name): errno=\(errno)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Testable delegate helpers
+
+    func handleSocketSendFailure(_ sock: GCDAsyncUdpSocket?, error: Error?) {
+        guard !isStopping else { return }
+        if let error {
+            if SSDPLocalNetworkErrorClassifier.isHostUnreachable(error) {
+                Logger.swiftUPnP.warning("SSDP didNotSendDataWithTag encountered EHOSTUNREACH(65): \(error.localizedDescription)")
+            } else {
+                Logger.swiftUPnP.error("SSDP didNotSendDataWithTag error: \(error.localizedDescription)")
+            }
+            onDiscoveryError?(error)
+        }
+        // Do not tear down healthy interfaces on a single interface send failure.
+        if let sock, sock === listenerSocket {
+            listenerSocket = nil
+        }
+    }
+
+    func handleSocketClosed(_ sock: GCDAsyncUdpSocket?, error: Error?) {
+        guard !isStopping else { return }
+        if let error {
+            if SSDPLocalNetworkErrorClassifier.isHostUnreachable(error) {
+                Logger.swiftUPnP.warning("SSDP udpSocketDidClose encountered EHOSTUNREACH(65): \(error.localizedDescription)")
+            } else {
+                Logger.swiftUPnP.error("SSDP udpSocketDidClose error: \(error.localizedDescription)")
+            }
+            onDiscoveryError?(error)
+        }
+
+        guard let sock else { return }
+        if sock === listenerSocket {
+            listenerSocket = nil
+        } else {
+            senderSockets.removeAll { $0.socket === sock }
         }
     }
 }
 
 extension SSDPCocoaAsyncSocketDiscovery: GCDAsyncUdpSocketDelegate {
-    public func udpSocket(_: GCDAsyncUdpSocket, didNotSendDataWithTag _: Int, dueToError _: Error?) {
-        stopDiscovery()
+    public func udpSocket(_ sock: GCDAsyncUdpSocket, didNotSendDataWithTag _: Int, dueToError error: Error?) {
+        handleSocketSendFailure(sock, error: error)
     }
 
-    public func udpSocketDidClose(_: GCDAsyncUdpSocket, withError _: Error?) {
-        stopDiscovery()
+    public func udpSocketDidClose(_ sock: GCDAsyncUdpSocket, withError error: Error?) {
+        handleSocketClosed(sock, error: error)
     }
 
     public func udpSocket(_: GCDAsyncUdpSocket, didReceive data: Data, fromAddress _: Data, withFilterContext _: Any?) {

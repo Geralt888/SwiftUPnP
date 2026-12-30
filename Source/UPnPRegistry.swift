@@ -49,67 +49,131 @@ public class UPnPRegistry {
         deviceRemovedSubject.receive(on: RunLoop.main).eraseToAnyPublisher()
     }
 
+    private var discoveryErrorSubject = PassthroughSubject<Error, Never>()
+    public var discoveryError: AnyPublisher<Error, Never> {
+        discoveryErrorSubject.receive(on: DispatchQueue.main).eraseToAnyPublisher()
+    }
+
     private let eventCallBackPath = "/Event/\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
     private var eventCallbackUrl: URL?
     private let eventSubject = PassthroughSubject<(String, Data), Never>()
     private lazy var eventPublisher: AnyPublisher<(String, Data), Never> = eventSubject.share().eraseToAnyPublisher()
 
     private let types: [String]
+    private let generationLock = NSLock()
+    private var discoveryGeneration: UInt64 = 0
+
+    private func advanceDiscoveryGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        discoveryGeneration &+= 1
+        return discoveryGeneration
+    }
+
+    private func currentDiscoveryGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return discoveryGeneration
+    }
 
     public init(types: [String] = ["urn:schemas-upnp-org:service:AVTransport:1", "urn:schemas-upnp-org:device:MediaServer:1", "urn:linn-co-uk:device:Source:1", "urn:av-openhome-org:device:Source:1"],
                 httpServerPortRange _: Range<UInt16> = 51000 ..< 51099)
     {
         self.types = types
-//            .filter { $0.contains(":device:") }
-//        if self.types.count != types.count {
-//            Logger.swiftUPnP.error("Only device types are discovered, service types will be discovered indirectly from the device description. Non-device types will be filtered.")
-//        }
+        discoveryEngine.registry = self
+        discoveryEngine.usesExplicitRegistry = true
+        discoveryEngine.onDiscoveryError = { [weak self] error in
+            self?.discoveryErrorSubject.send(error)
+        }
     }
 
     public func startDiscovery() throws {
-        Task {
-            do {
-                try discoveryEngine.startDiscovery(forTypes: types)
-            } catch {
-                print(error)
+        _ = advanceDiscoveryGeneration()
+        let startBlock: () throws -> Void = {
+            try self.discoveryEngine.startDiscovery(forTypes: self.types)
+            self.discoveryEngine.searchRequest()
+        }
+        do {
+            if Thread.isMainThread {
+                try startBlock()
+            } else {
+                try DispatchQueue.main.sync(execute: startBlock)
             }
+        } catch {
+            discoveryErrorSubject.send(error)
+            throw error
+        }
+    }
+
+    public func sendSearchRequest() {
+        if Thread.isMainThread {
             discoveryEngine.searchRequest()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.discoveryEngine.searchRequest()
+            }
         }
     }
 
     public func stopDiscovery() {
-        Task {
-            await MainActor.run {
-                devices.removeAll(keepingCapacity: false)
+        let expectedGeneration = advanceDiscoveryGeneration()
+        let stopBlock = { [weak self] in
+            guard let self else { return }
+            self.discoveryEngine.stopDiscovery()
+            MainActor.assumeIsolated {
+                guard self.currentDiscoveryGeneration() == expectedGeneration else { return }
+                self.devices.removeAll(keepingCapacity: false)
             }
         }
-        discoveryEngine.stopDiscovery()
+        if Thread.isMainThread {
+            stopBlock()
+        } else {
+            DispatchQueue.main.async(execute: stopBlock)
+        }
+    }
+
+    public static func makeBaseURL(from deviceURL: URL) -> URL? {
+        guard let scheme = deviceURL.scheme, !scheme.isEmpty,
+              let host = deviceURL.host, !host.isEmpty
+        else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = deviceURL.port
+        return components.url
     }
 
     @MainActor
     public func add(_ device: UPnPDevice) {
+        let capturedGeneration = currentDiscoveryGeneration()
         guard devices.contains(where: { $0.id == device.id && $0.servicesLoaded == true }) == false else { return }
         devices.removeAll(where: { $0.id == device.id })
         devices.append(device)
 
         Logger.swiftUPnP.debug("device \(device.id)")
-        Task {
+        Task { [weak self] in
             guard await device.loadRoot() == true else {
                 Logger.swiftUPnP.error("Failed to load root on \(device.url)")
                 return
             }
+            guard let self, self.currentDiscoveryGeneration() == capturedGeneration else { return }
 
             if let deviceServices = device.deviceDefinition?.device.serviceList?.service {
                 for deviceService in deviceServices {
-                    guard let service = typedService(device: device, serviceUrn: deviceService.serviceType) else { continue }
+                    guard self.currentDiscoveryGeneration() == capturedGeneration else { return }
+                    guard let service = self.typedService(device: device, serviceUrn: deviceService.serviceType) else { continue }
 
                     await service.loadScdp()
+                    guard self.currentDiscoveryGeneration() == capturedGeneration else { return }
                     device.add(service)
                 }
             }
 
+            guard self.currentDiscoveryGeneration() == capturedGeneration else { return }
             device.servicesLoaded = true
-            deviceAddedSubject.send(device)
+            self.deviceAddedSubject.send(device)
         }
     }
 
@@ -124,8 +188,8 @@ public class UPnPRegistry {
         guard let deviceServices = device.deviceDefinition?.device.serviceList?.service,
               let deviceService = deviceServices.first(where: { $0.serviceType == serviceUrn }) else { return nil }
 
-        let baseURL = URL(string: "\(device.url.scheme!)://\(device.url.host!):\(device.url.port!)")
-        guard let controlUrl = URL(string: deviceService.controlURL, relativeTo: baseURL),
+        guard let baseURL = Self.makeBaseURL(from: device.url),
+              let controlUrl = URL(string: deviceService.controlURL, relativeTo: baseURL),
               let scpdUrl = URL(string: deviceService.SCPDURL, relativeTo: baseURL)
         else {
             return nil

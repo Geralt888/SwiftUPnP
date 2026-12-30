@@ -97,8 +97,9 @@ public class UPnPService: Equatable, Identifiable, Hashable {
     }
 
     private var bag = Set<AnyCancellable>()
+    var urlSession: URLSession
 
-    init(device: UPnPDevice, controlUrl: URL, scpdUrl: URL, eventUrl: URL?, serviceType: String, serviceId: String, eventPublisher: AnyPublisher<(String, Data), Never>, eventCallbackUrl: URL?) {
+    init(device: UPnPDevice, controlUrl: URL, scpdUrl: URL, eventUrl: URL?, serviceType: String, serviceId: String, eventPublisher: AnyPublisher<(String, Data), Never>, eventCallbackUrl: URL?, urlSession: URLSession = .shared) {
         self.device = device
         self.controlUrl = controlUrl
         self.scpdUrl = scpdUrl
@@ -107,6 +108,7 @@ public class UPnPService: Equatable, Identifiable, Hashable {
         self.serviceId = serviceId
         self.eventPublisher = eventPublisher
         self.eventCallbackUrl = eventCallbackUrl
+        self.urlSession = urlSession
     }
 
     public static func == (lhs: UPnPService, rhs: UPnPService) -> Bool {
@@ -153,6 +155,50 @@ public class UPnPService: Equatable, Identifiable, Hashable {
         }
     }
 
+    public static func validateHTTPResponse(_ response: URLResponse, data: Data, action: String) throws {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw UPnPError.invalidResponse(action: action)
+        }
+        guard (200 ... 299).contains(httpResponse.statusCode) else {
+            let snippet = extractSOAPFaultSummary(from: data)
+            throw UPnPError.httpError(statusCode: httpResponse.statusCode, action: action, body: snippet)
+        }
+    }
+
+    private static func extractSOAPFaultSummary(from data: Data) -> String? {
+        guard !data.isEmpty,
+              let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        if let errorDescription = extractXMLTagValue("errorDescription", from: raw) {
+            if let errorCode = extractXMLTagValue("errorCode", from: raw) {
+                return "\(errorCode) \(errorDescription)"
+            }
+            return errorDescription
+        }
+        if let faultString = extractXMLTagValue("faultstring", from: raw) {
+            return faultString
+        }
+        if raw.count > 240 {
+            return String(raw.prefix(240)) + "…"
+        }
+        return raw
+    }
+
+    private static func extractXMLTagValue(_ tag: String, from xml: String) -> String? {
+        let openTag = "<\(tag)>"
+        let closeTag = "</\(tag)>"
+        guard let startRange = xml.range(of: openTag),
+              let endRange = xml.range(of: closeTag, range: startRange.upperBound ..< xml.endIndex)
+        else {
+            return nil
+        }
+        let value = xml[startRange.upperBound ..< endRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
     func post(action: String, envelope: Codable, log: MessageLog = .none) async throws {
         var request = URLRequest(url: controlUrl)
         request.httpMethod = "POST"
@@ -167,12 +213,16 @@ public class UPnPService: Equatable, Identifiable, Hashable {
                                           header: XMLHeader(version: 1.0, encoding: "UTF-8"))
 
         request.httpBody = httpBody
-        request.setValue("\(String(decoding: httpBody, as: UTF8.self).count)", forHTTPHeaderField: "Content-Length")
+        request.setValue("\(httpBody.count)", forHTTPHeaderField: "Content-Length")
         if log == .body || log == .bodyAndResponse, let httpBodyString = String(data: httpBody, encoding: .utf8) {
             Logger.swiftUPnP.info("Body(\(action)): \(httpBodyString)")
         }
 
-        let _ = try await URLSession.shared.data(for: request)
+        let (data, response) = try await urlSession.data(for: request)
+        if log == .response || log == .bodyAndResponse, let httpResponseBodyString = String(data: data, encoding: .utf8) {
+            Logger.swiftUPnP.info("Response Body(\(action)): \(httpResponseBodyString)")
+        }
+        try Self.validateHTTPResponse(response, data: data, action: action)
     }
 
     func postWithResult<T: Decodable>(action: String, envelope: Codable, log: MessageLog = .none) async throws -> T {
@@ -189,15 +239,16 @@ public class UPnPService: Equatable, Identifiable, Hashable {
                                           header: XMLHeader(version: 1.0, encoding: "UTF-8"))
 
         request.httpBody = httpBody
-        request.setValue("\(String(decoding: httpBody, as: UTF8.self).count)", forHTTPHeaderField: "Content-Length")
+        request.setValue("\(httpBody.count)", forHTTPHeaderField: "Content-Length")
         if log == .body || log == .bodyAndResponse, let httpBodyString = String(data: httpBody, encoding: .utf8) {
             Logger.swiftUPnP.info("Body(\(action)): \(httpBodyString)")
         }
 
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await urlSession.data(for: request)
         if log == .response || log == .bodyAndResponse, let httpResponseBodyString = String(data: data, encoding: .utf8) {
             Logger.swiftUPnP.info("Response Body(\(action)): \(httpResponseBodyString)")
         }
+        try Self.validateHTTPResponse(response, data: data, action: action)
 
         let decoder = XMLDecoder()
         decoder.shouldProcessNamespaces = false

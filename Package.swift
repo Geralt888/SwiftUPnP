@@ -29,5 +29,13 @@ let package = Package(
             ],
             path: "Source"
         ),
+        .testTarget(
+            name: "SwiftUPnPTests",
+            dependencies: [
+                "SwiftUPnP",
+            ],
+            path: "Tests/SwiftUPnPTests",
+            exclude: ["Resources"]
+        ),
     ]
 )
