@@ -28,13 +28,25 @@ import Combine
 import Foundation
 import os.log
 
+protocol SSDPDiscoveryEngine: AnyObject {
+    var registry: UPnPRegistry? { get set }
+    var usesExplicitRegistry: Bool { get set }
+    var onDiscoveryError: ((Error) -> Void)? { get set }
+
+    func startDiscovery(forTypes types: [String]) throws
+    func stopDiscovery()
+    func searchRequest()
+}
+
+extension SSDPCocoaAsyncSocketDiscovery: SSDPDiscoveryEngine {}
+
 public class UPnPRegistry {
     public static let shared = UPnPRegistry()
 
     // Use CocoaAsyncSocket discovery for SSDP, as the standard network framework doesn't support when
     // multiple apps connect to the same multicast port (see https://developer.apple.com/forums/thread/716339)
 //    private let discoveryEngine = SSDPNetworkDiscovery()
-    private let discoveryEngine = SSDPCocoaAsyncSocketDiscovery()
+    private let discoveryEngine: SSDPDiscoveryEngine
     @MainActor
     public private(set) var devices = [UPnPDevice]()
     private var deviceAddedSubject = PassthroughSubject<UPnPDevice, Never>()
@@ -80,10 +92,36 @@ public class UPnPRegistry {
                 httpServerPortRange _: Range<UInt16> = 51000 ..< 51099)
     {
         self.types = types
+        self.discoveryEngine = SSDPCocoaAsyncSocketDiscovery()
+        configureDiscoveryEngine()
+    }
+
+    init(types: [String] = ["urn:schemas-upnp-org:service:AVTransport:1", "urn:schemas-upnp-org:device:MediaServer:1", "urn:linn-co-uk:device:Source:1", "urn:av-openhome-org:device:Source:1"],
+         discoveryEngine: SSDPDiscoveryEngine)
+    {
+        self.types = types
+        self.discoveryEngine = discoveryEngine
+        configureDiscoveryEngine()
+    }
+
+    private func configureDiscoveryEngine() {
         discoveryEngine.registry = self
         discoveryEngine.usesExplicitRegistry = true
         discoveryEngine.onDiscoveryError = { [weak self] error in
             self?.discoveryErrorSubject.send(error)
+        }
+    }
+
+    deinit {
+        let engine = discoveryEngine
+        if Thread.isMainThread {
+            engine.onDiscoveryError = nil
+            engine.stopDiscovery()
+        } else {
+            DispatchQueue.main.async {
+                engine.onDiscoveryError = nil
+                engine.stopDiscovery()
+            }
         }
     }
 
@@ -119,9 +157,9 @@ public class UPnPRegistry {
         let expectedGeneration = advanceDiscoveryGeneration()
         let stopBlock = { [weak self] in
             guard let self else { return }
+            guard self.currentDiscoveryGeneration() == expectedGeneration else { return }
             self.discoveryEngine.stopDiscovery()
             MainActor.assumeIsolated {
-                guard self.currentDiscoveryGeneration() == expectedGeneration else { return }
                 self.devices.removeAll(keepingCapacity: false)
             }
         }

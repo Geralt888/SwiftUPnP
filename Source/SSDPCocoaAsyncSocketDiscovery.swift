@@ -42,10 +42,18 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
     private var senderSockets: [SenderSocketEntry] = []
     private var isStopping = false
     private let interfaceProvider: () -> [SSDPNetworkInterface]
+    private let listenerPort: UInt16?
 
-    init(interfaceProvider: @escaping () -> [SSDPNetworkInterface] = SSDPNetworkInterfaceFilter.activePhysicalIPv4Interfaces) {
+    init(interfaceProvider: @escaping () -> [SSDPNetworkInterface] = SSDPNetworkInterfaceFilter.activePhysicalIPv4Interfaces,
+         listenerPort: UInt16? = nil)
+    {
         self.interfaceProvider = interfaceProvider
+        self.listenerPort = listenerPort
         super.init()
+    }
+
+    deinit {
+        stopDiscovery()
     }
 
     var activeSenderSocketCount: Int {
@@ -54,6 +62,10 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
 
     var hasActiveListenerSocket: Bool {
         listenerSocket != nil
+    }
+
+    var activeListenerSocketForTesting: GCDAsyncUdpSocket? {
+        listenerSocket
     }
 
     func startDiscovery(forTypes types: [String]) throws {
@@ -69,7 +81,7 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
         do {
             try listener.enableReusePort(true)
             try listener.enableBroadcast(true)
-            try listener.bind(toPort: multicastUDPPort)
+            try listener.bind(toPort: listenerPort ?? multicastUDPPort)
 
             if physicalInterfaces.isEmpty {
                 do {
@@ -101,6 +113,7 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
 
             try listener.beginReceiving()
         } catch {
+            listener.setDelegate(nil)
             listener.close()
             throw error
         }
@@ -242,9 +255,12 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
             }
             onDiscoveryError?(error)
         }
-        // Do not tear down healthy interfaces on a single interface send failure.
-        if let sock, sock === listenerSocket {
-            listenerSocket = nil
+        // Datagram send failures (e.g. macOS 15 LNP EHOSTUNREACH(65)) do not close the UDP socket.
+        // Keep listenerSocket and senderSockets owned and active so periodic M-SEARCH retries and
+        // passive SSDP NOTIFY reception continue working, and stopDiscovery() can close every
+        // socket cleanly. Only detach if the socket has actually closed.
+        if let sock, sock.isClosed() {
+            detachClosedSocket(sock)
         }
     }
 
@@ -260,6 +276,14 @@ class SSDPCocoaAsyncSocketDiscovery: SSDPDiscovery {
         }
 
         guard let sock else { return }
+        detachClosedSocket(sock)
+    }
+
+    private func detachClosedSocket(_ sock: GCDAsyncUdpSocket) {
+        sock.setDelegate(nil)
+        if !sock.isClosed() {
+            sock.close()
+        }
         if sock === listenerSocket {
             listenerSocket = nil
         } else {

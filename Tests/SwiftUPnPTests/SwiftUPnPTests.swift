@@ -3,11 +3,50 @@
 //  SwiftUPnPTests
 //
 
+import CocoaAsyncSocket
 import Combine
 import Darwin
 import Foundation
 @testable import SwiftUPnP
 import XCTest
+
+private final class NoopUdpSocketDelegate: NSObject, GCDAsyncUdpSocketDelegate {}
+
+private final class TrackingSSDPDiscovery: SSDPCocoaAsyncSocketDiscovery {
+    var socketClosedCallbackCount = 0
+
+    override func handleSocketClosed(_ sock: GCDAsyncUdpSocket?, error: Error?) {
+        socketClosedCallbackCount += 1
+        super.handleSocketClosed(sock, error: error)
+    }
+}
+
+private final class MockSSDPDiscoveryEngine: SSDPDiscoveryEngine {
+    weak var registry: UPnPRegistry?
+    var usesExplicitRegistry = false
+    var onDiscoveryError: ((Error) -> Void)?
+
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private(set) var searchCount = 0
+    private(set) var isRunning = false
+    private(set) var lastStopExecutedOnMainThread: Bool?
+
+    func startDiscovery(forTypes _: [String]) throws {
+        startCount += 1
+        isRunning = true
+    }
+
+    func stopDiscovery() {
+        stopCount += 1
+        isRunning = false
+        lastStopExecutedOnMainThread = Thread.isMainThread
+    }
+
+    func searchRequest() {
+        searchCount += 1
+    }
+}
 
 private final class StubURLProtocol: URLProtocol {
     static var requestHandler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
@@ -269,5 +308,179 @@ final class SwiftUPnPTests: XCTestCase {
 
         XCTAssertEqual(receivedErrors.count, 2)
         XCTAssertTrue(receivedErrors.allSatisfy { SSDPLocalNetworkErrorClassifier.isHostUnreachable($0) })
+    }
+
+    // MARK: - 7. FIX-18: Listener socket lifecycle on send failure & startup failure
+
+    func testListenerSendFailureRetainsSocketAndStopsCleanlyAcrossCycles() throws {
+        let discovery = SSDPCocoaAsyncSocketDiscovery(interfaceProvider: { [] }, listenerPort: 0)
+        var receivedErrors: [Error] = []
+        discovery.onDiscoveryError = { error in
+            receivedErrors.append(error)
+        }
+        let ehostUnreach = NSError(domain: NSPOSIXErrorDomain, code: Int(EHOSTUNREACH), userInfo: nil)
+
+        var previousSockets: [GCDAsyncUdpSocket] = []
+        for cycle in 1 ... 3 {
+            try discovery.startDiscovery(forTypes: ["urn:schemas-upnp-org:service:AVTransport:1"])
+            let listener = try XCTUnwrap(discovery.activeListenerSocketForTesting)
+            XCTAssertTrue(discovery.hasActiveListenerSocket)
+            XCTAssertFalse(listener.isClosed())
+            XCTAssertNotNil(listener.delegate())
+
+            // Simulate fallback M-SEARCH send failure (e.g. macOS 15 LNP EHOSTUNREACH(65)).
+            discovery.handleSocketSendFailure(listener, error: ehostUnreach)
+
+            // Socket must stay tracked and open (not leaked as an orphaned open socket)
+            // so retries/passive NOTIFY continue and stopDiscovery() can close it cleanly.
+            XCTAssertEqual(receivedErrors.count, cycle)
+            XCTAssertTrue(discovery.hasActiveListenerSocket)
+            XCTAssertFalse(listener.isClosed())
+
+            discovery.stopDiscovery()
+            XCTAssertFalse(discovery.hasActiveListenerSocket)
+            XCTAssertTrue(listener.isClosed())
+            XCTAssertNil(listener.delegate())
+            previousSockets.append(listener)
+        }
+
+        XCTAssertTrue(previousSockets.allSatisfy { $0.isClosed() && $0.delegate() == nil })
+
+        // Verify handleSocketClosed detaches and closes listener cleanly.
+        try discovery.startDiscovery(forTypes: ["urn:schemas-upnp-org:service:AVTransport:1"])
+        let listener = try XCTUnwrap(discovery.activeListenerSocketForTesting)
+        discovery.handleSocketClosed(listener, error: ehostUnreach)
+        XCTAssertFalse(discovery.hasActiveListenerSocket)
+        XCTAssertTrue(listener.isClosed())
+        XCTAssertNil(listener.delegate())
+    }
+
+    func testStartDiscoveryFailureClearsDelegateBeforeClosingListener() throws {
+        // Bind an exclusive UDP socket without SO_REUSEPORT so discovery.startDiscovery fails in bind().
+        let blockerDelegate = NoopUdpSocketDelegate()
+        let blocker = GCDAsyncUdpSocket(delegate: blockerDelegate, delegateQueue: DispatchQueue.main)
+        blocker.setIPv4Enabled(true)
+        blocker.setIPv6Enabled(false)
+        try blocker.bind(toPort: 0)
+        defer {
+            blocker.setDelegate(nil)
+            blocker.close()
+        }
+        let occupiedPort = blocker.localPort()
+        XCTAssertGreaterThan(occupiedPort, 0)
+
+        let discovery = TrackingSSDPDiscovery(interfaceProvider: { [] }, listenerPort: occupiedPort)
+        var receivedErrors: [Error] = []
+        discovery.onDiscoveryError = { error in
+            receivedErrors.append(error)
+        }
+
+        XCTAssertThrowsError(try discovery.startDiscovery(forTypes: ["urn:schemas-upnp-org:service:AVTransport:1"]))
+        XCTAssertFalse(discovery.hasActiveListenerSocket)
+
+        // Drain DispatchQueue.main to verify no stale async udpSocketDidClose callback fires.
+        let drained = expectation(description: "Main queue drained after failed startDiscovery")
+        DispatchQueue.main.async {
+            drained.fulfill()
+        }
+        wait(for: [drained], timeout: 2.0)
+
+        XCTAssertEqual(discovery.socketClosedCallbackCount, 0)
+        XCTAssertTrue(receivedErrors.isEmpty)
+    }
+
+    // MARK: - 8. FIX-18: UPnPRegistry cross-thread stopDiscovery generation guard & deinit safety
+
+    func testStopDiscoveryFromBackgroundThreadDoesNotKillNewerStartDiscoverySession() throws {
+        let engine = MockSSDPDiscoveryEngine()
+        let registry = UPnPRegistry(
+            types: ["urn:schemas-upnp-org:service:AVTransport:1"],
+            discoveryEngine: engine
+        )
+
+        // Queue a background stopDiscovery() while main thread is busy.
+        let backgroundStopQueued = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            registry.stopDiscovery()
+            backgroundStopQueued.signal()
+        }
+        XCTAssertEqual(backgroundStopQueued.wait(timeout: .now() + 2.0), .success)
+
+        // Before the queued main.async stopBlock executes, start a newer discovery session on main thread.
+        try registry.startDiscovery()
+        XCTAssertEqual(engine.startCount, 1)
+        XCTAssertTrue(engine.isRunning)
+
+        // Drain main queue so the stale stopBlock runs.
+        let staleStopDrained = expectation(description: "Stale stopBlock drained")
+        DispatchQueue.main.async {
+            staleStopDrained.fulfill()
+        }
+        wait(for: [staleStopDrained], timeout: 2.0)
+
+        // Stale stopBlock must NOT stop the newer startDiscovery() session.
+        XCTAssertEqual(engine.stopCount, 0)
+        XCTAssertTrue(engine.isRunning)
+
+        // A subsequent background stopDiscovery() with no newer start MUST stop the engine.
+        let validStopQueued = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            registry.stopDiscovery()
+            validStopQueued.signal()
+        }
+        XCTAssertEqual(validStopQueued.wait(timeout: .now() + 2.0), .success)
+
+        let validStopDrained = expectation(description: "Valid stopBlock drained")
+        DispatchQueue.main.async {
+            validStopDrained.fulfill()
+        }
+        wait(for: [validStopDrained], timeout: 2.0)
+
+        XCTAssertEqual(engine.stopCount, 1)
+        XCTAssertFalse(engine.isRunning)
+        XCTAssertEqual(engine.lastStopExecutedOnMainThread, true)
+    }
+
+    func testUPnPRegistryDeinitStopsDiscoveryEngineSafelyOnMainAndBackgroundThreads() throws {
+        // 1. Deinit on main thread stops discovery engine synchronously.
+        let mainEngine = MockSSDPDiscoveryEngine()
+        do {
+            let registry = UPnPRegistry(
+                types: ["urn:schemas-upnp-org:service:AVTransport:1"],
+                discoveryEngine: mainEngine
+            )
+            try registry.startDiscovery()
+            XCTAssertTrue(mainEngine.isRunning)
+        }
+        XCTAssertEqual(mainEngine.stopCount, 1)
+        XCTAssertFalse(mainEngine.isRunning)
+        XCTAssertEqual(mainEngine.lastStopExecutedOnMainThread, true)
+
+        // 2. Deinit on background thread must not crash MainActor and must stop engine on main queue.
+        let bgEngine = MockSSDPDiscoveryEngine()
+        let bgDeallocated = expectation(description: "Registry deallocated on background thread")
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let registry = UPnPRegistry(
+                    types: ["urn:schemas-upnp-org:service:AVTransport:1"],
+                    discoveryEngine: bgEngine
+                )
+                try registry.startDiscovery()
+            } catch {
+                XCTFail("Unexpected startDiscovery error: \(error)")
+            }
+            bgDeallocated.fulfill()
+        }
+        wait(for: [bgDeallocated], timeout: 2.0)
+
+        let mainDrained = expectation(description: "Main queue drained after background deinit")
+        DispatchQueue.main.async {
+            mainDrained.fulfill()
+        }
+        wait(for: [mainDrained], timeout: 2.0)
+
+        XCTAssertEqual(bgEngine.stopCount, 1)
+        XCTAssertFalse(bgEngine.isRunning)
+        XCTAssertEqual(bgEngine.lastStopExecutedOnMainThread, true)
     }
 }
